@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Silhouette Interaction</title>
+<style>
+  html,body { height:100%; margin:0; background: #ffffff; overflow: hidden; }
+  canvas { display:block; width:100vw; height:100vh; background:white; }
+  video { display:none; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<video id="video" autoplay playsinline></video>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/body-pix@latest"></script>
+<script>
+(async () => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const video = document.getElementById('video');
+  const PREFERRED_WIDTH = 1280;
+  const PREFERRED_HEIGHT = 720;
+  async function setupCamera() {
+    const constraints = {
+      audio: false,
+      video: {
+        width: { ideal: PREFERRED_WIDTH },
+        height: { ideal: PREFERRED_HEIGHT },
+        facingMode: 'user' // Change to 'environment' if using a rear camera for projection setup
+      }
+    };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = stream;
+    await new Promise((resolve) => {
+      video.onloadedmetadata = () => {
+        video.play();
+        resolve();
+      };
+    });
+    canvas.width = video.videoWidth || PREFERRED_WIDTH;
+    canvas.height = video.videoHeight || PREFERRED_HEIGHT;
+  }
+  const net = await bodyPix.load({
+    architecture: 'MobileNetV1',
+    outputStride: 16,
+    multiplier: 0.75,
+    quantBytes: 2
+  });
+  const MASK_THRESHOLD = 0.5;
+
+  const CMY_COLORS = [
+    [0, 255, 255],   // Cyan
+    [255, 0, 255],   // Magenta
+    [255, 255, 0]    // Yellow
+  ];
+
+  const maskCanvas = document.createElement('canvas');
+  const maskCtx = maskCanvas.getContext('2d');
+
+  const upscaleCanvas = document.createElement('canvas');
+  const upscaleCtx = upscaleCanvas.getContext('2d');
+
+  // Temporal smoothing buffer
+  let previousMasks = [];
+  const BUFFER_SIZE = 3; // Number of frames to average
+
+  // Person tracking - map positions to consistent color indices
+  let personPositions = [];
+
+  function detectOneHandUp(segData, width, height) {
+    const topHalf = Math.floor(height / 2);
+
+    // Find the widest span in top half
+    let maxWidth = 0;
+
+    for (let y = 0; y < topHalf; y += 3) {
+      let leftmost = -1;
+      let rightmost = -1;
+
+      for (let x = 0; x < width; x++) {
+        if (segData[y * width + x] === 1) {
+          if (leftmost === -1) leftmost = x;
+          rightmost = x;
+        }
+      }
+
+      if (leftmost >= 0 && rightmost >= 0) {
+        const span = rightmost - leftmost;
+        if (span > maxWidth) maxWidth = span;
+      }
+    }
+
+    // One hand: moderate width
+    return maxWidth > width * 0.52 && maxWidth < width * 0.70;
+  }
+
+  function detectTwoHandsUp(segData, width, height) {
+    const topHalf = Math.floor(height / 2);
+
+    // Find the widest span in top half
+    let maxWidth = 0;
+
+    for (let y = 0; y < topHalf; y += 3) {
+      let leftmost = -1;
+      let rightmost = -1;
+
+      for (let x = 0; x < width; x++) {
+        if (segData[y * width + x] === 1) {
+          if (leftmost === -1) leftmost = x;
+          rightmost = x;
+        }
+      }
+
+      if (leftmost >= 0 && rightmost >= 0) {
+        const span = rightmost - leftmost;
+        if (span > maxWidth) maxWidth = span;
+      }
+    }
+
+    // Two hands: very wide span
+    return maxWidth > width * 0.75;
+  }
+
+  function assignConsistentColors(segmentation) {
+    const currentPositions = segmentation.map(seg => {
+      // Calculate center of mass for each person
+      let sumX = 0, sumY = 0, count = 0;
+      for (let y = 0; y < seg.height; y++) {
+        for (let x = 0; x < seg.width; x++) {
+          if (seg.data[y * seg.width + x] === 1) {
+            sumX += x;
+            sumY += y;
+            count++;
+          }
+        }
+      }
+      return count > 0 ? { x: sumX / count, y: sumY / count } : null;
+    }).filter(p => p !== null);
+
+    // Match current positions to previous positions
+    const assignments = new Array(segmentation.length).fill(-1);
+    const used = new Set();
+
+    currentPositions.forEach((pos, i) => {
+      if (!pos) return;
+
+      // Find closest previous position
+      let minDist = Infinity;
+      let bestMatch = -1;
+
+      personPositions.forEach((prevPos, j) => {
+        if (used.has(j)) return;
+        const dist = Math.sqrt((pos.x - prevPos.x) ** 2 + (pos.y - prevPos.y) ** 2);
+        if (dist < minDist && dist < 100) { // Threshold for matching
+          minDist = dist;
+          bestMatch = j;
+        }
+      });
+
+      if (bestMatch >= 0) {
+        assignments[i] = bestMatch;
+        used.add(bestMatch);
+      } else {
+        // New person - assign next available color
+        assignments[i] = personPositions.length;
+      }
+    });
+
+    // Update person positions
+    personPositions = currentPositions.map((pos, i) => pos || personPositions[assignments[i]]);
+
+    return assignments;
+  }
+
+  const processFrame = async () => {
+    const config = {
+      flipHorizontal: false,
+      internalResolution: 'high',
+      segmentationThreshold: MASK_THRESHOLD,
+      maxDetections: 3,
+      scoreThreshold: 0.3,
+      nmsRadius: 20
+    };
+    const segmentation = await net.segmentMultiPerson(video, config);
+
+    if (segmentation.length === 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+
+    // Get consistent color assignments based on person tracking
+    const colorAssignments = assignConsistentColors(segmentation);
+
+    const maskWidth = segmentation[0].width;
+    const maskHeight = segmentation[0].height;
+    maskCanvas.width = maskWidth;
+    maskCanvas.height = maskHeight;
+    maskCtx.clearRect(0, 0, maskWidth, maskHeight);
+    const outImageData = maskCtx.createImageData(maskWidth, maskHeight);
+    const outData = outImageData.data;
+
+    // Initialize to white
+    for (let i = 0; i < outData.length; i += 4) {
+      outData[i] = 255;
+      outData[i + 1] = 255;
+      outData[i + 2] = 255;
+      outData[i + 3] = 255;
+    }
+
+    // Color accumulation with alpha blending
+    const colorAccum = new Float32Array(maskWidth * maskHeight * 4); // RGBA
+
+    // Initialize to transparent white
+    for (let i = 0; i < maskWidth * maskHeight; i++) {
+      colorAccum[i * 4] = 255;
+      colorAccum[i * 4 + 1] = 255;
+      colorAccum[i * 4 + 2] = 255;
+      colorAccum[i * 4 + 3] = 0; // fully transparent
+    }
+
+    // Detect gestures ONLY for single person
+    let gestureColor = null;
+    if (segmentation.length === 1) {
+      const maskData = segmentation[0].data;
+
+      if (detectTwoHandsUp(maskData, maskWidth, maskHeight)) {
+        gestureColor = [255, 0, 0]; // Red for 2 hands up
+      } else if (detectOneHandUp(maskData, maskWidth, maskHeight)) {
+        gestureColor = [0, 255, 0]; // Green for 1 hand up
+      } else {
+        gestureColor = [0, 255, 255]; // Cyan default
+      }
+    }
+    // If more than 1 person, gestureColor stays null and CMY will be used
+
+    // Process each detected person with alpha blending
+    segmentation.forEach((seg, personIndex) => {
+      let color;
+
+      // Use gesture color ONLY if exactly 1 person detected AND gesture color exists
+      if (segmentation.length === 1 && gestureColor !== null) {
+        color = gestureColor;
+      } else {
+        // Multiple people OR gesture detection failed: use CMY colors
+        const colorIndex = colorAssignments[personIndex] % CMY_COLORS.length;
+        color = CMY_COLORS[colorIndex];
+      }
+
+      const maskData = seg.data;
+      const alpha = 0.5; // 50% opacity for more visible blending
+
+      for (let p = 0; p < maskData.length; p++) {
+        if (maskData[p] === 1) {
+          const idx = p * 4;
+          const oldAlpha = colorAccum[idx + 3] / 255;
+          const newAlpha = alpha;
+          const outAlpha = oldAlpha + newAlpha * (1 - oldAlpha);
+
+          if (outAlpha > 0) {
+            // Alpha compositing formula
+            colorAccum[idx] = (colorAccum[idx] * oldAlpha + color[0] * newAlpha * (1 - oldAlpha)) / outAlpha;
+            colorAccum[idx + 1] = (colorAccum[idx + 1] * oldAlpha + color[1] * newAlpha * (1 - oldAlpha)) / outAlpha;
+            colorAccum[idx + 2] = (colorAccum[idx + 2] * oldAlpha + color[2] * newAlpha * (1 - oldAlpha)) / outAlpha;
+            colorAccum[idx + 3] = outAlpha * 255;
+          }
+        }
+      }
+    });
+
+    previousMasks.push(new Float32Array(colorAccum));
+    if (previousMasks.length > BUFFER_SIZE) {
+      previousMasks.shift();
+    }
+
+    const smoothedColors = new Float32Array(maskWidth * maskHeight * 4);
+    for (let i = 0; i < smoothedColors.length; i++) {
+      let sum = 0;
+      for (let j = 0; j < previousMasks.length; j++) {
+        sum += previousMasks[j][i];
+      }
+      smoothedColors[i] = sum / previousMasks.length;
+    }
+
+    for (let i = 0; i < maskWidth * maskHeight; i++) {
+      const r = smoothedColors[i * 4];
+      const g = smoothedColors[i * 4 + 1];
+      const b = smoothedColors[i * 4 + 2];
+      const a = smoothedColors[i * 4 + 3];
+
+      if (a > 0) {
+        const base = i * 4;
+        outData[base] = Math.round(r);
+        outData[base + 1] = Math.round(g);
+        outData[base + 2] = Math.round(b);
+        outData[base + 3] = Math.round(a);
+      }
+    }
+
+    maskCtx.putImageData(outImageData, 0, 0);
+
+    upscaleCanvas.width = maskWidth * 3;
+    upscaleCanvas.height = maskHeight * 3;
+    upscaleCtx.imageSmoothingEnabled = false;
+    upscaleCtx.drawImage(maskCanvas, 0, 0, upscaleCanvas.width, upscaleCanvas.height);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    // Flip horizontally for mirror effect
+    ctx.save();
+    ctx.scale(-1, 1);
+    ctx.drawImage(upscaleCanvas, -canvas.width, 0, canvas.width, canvas.height);
+    ctx.restore();
+  };
+  try {
+    await setupCamera();
+  } catch (err) {
+    console.error('Camera setup failed:', err);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return;
+  }
+  async function frameLoop() {
+    await processFrame();
+    requestAnimationFrame(frameLoop);
+  }
+  frameLoop();
+  window.addEventListener('resize', () => {
+    canvas.style.width = '100vw';
+    canvas.style.height = '100vh';
+  });
+})();
+</script>
+</body>
+</html>
